@@ -3,7 +3,10 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
+	"io"
+	"os"
 )
 
 func EncodeRecord(lsn uint64, key, value []byte, tombstone byte) []byte {
@@ -43,5 +46,54 @@ func DecodeRecord(raw []byte) ([]byte, error) {
 	end := start + uint64(valSize)
 
 	return raw[start:end], nil
+
+}
+
+func ScanWAL(file *os.File) (map[string]Entry, error) {
+	var offset int64 = 0
+	keyDir := make(map[string]Entry)
+	header := make([]byte, 21)
+	for {
+		n, err := file.ReadAt(header, offset)
+		if n == 0 && err == io.EOF {
+			// Clean end of file right on a record boundary
+			break
+		}
+		if err != nil {
+			// Either a torn header (n > 0 && err == io.EOF) or another read error at the tail
+			if truncErr := file.Truncate(offset); truncErr != nil {
+				return nil, truncErr
+			}
+			break
+		}
+		keySize := binary.BigEndian.Uint32(header[13:17])
+		valSize := binary.BigEndian.Uint32(header[17:21])
+		recSize := int64(21) + int64(keySize) + int64(valSize)
+		recBuf := make([]byte, recSize)
+		n, err = file.ReadAt(recBuf, offset)
+		if err != nil || int64(n) < recSize {
+			// Torn payload / incomplete record at the tail
+			if truncErr := file.Truncate(offset); truncErr != nil {
+				return nil, truncErr
+			}
+			break
+		}
+		if binary.BigEndian.Uint32(recBuf[0:4]) != crc32.ChecksumIEEE(recBuf[4:]) {
+
+			if truncErr := file.Truncate(offset); truncErr != nil {
+				return nil, truncErr
+			}
+			break
+		}
+		key := string(recBuf[21 : 21+keySize])
+		if recBuf[12] == 1 {
+			delete(keyDir, key)
+		} else {
+			keyDir[key] = Entry{Offset: offset, Size: uint32(recSize)}
+		}
+		fmt.Printf("offset=%d size=%d\n", offset, recSize)
+		offset += recSize
+	}
+	return keyDir, nil
 
 }
