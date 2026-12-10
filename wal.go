@@ -49,8 +49,9 @@ func DecodeRecord(raw []byte) ([]byte, error) {
 
 }
 
-func ScanWAL(file *os.File) (map[string]Entry, error) {
+func ScanWAL(file *os.File) (map[string]Entry, uint64, error) {
 	var offset int64 = 0
+	var maxLSN uint64 = 0
 	keyDir := make(map[string]Entry)
 	header := make([]byte, 21)
 	for {
@@ -62,7 +63,7 @@ func ScanWAL(file *os.File) (map[string]Entry, error) {
 		if err != nil {
 			// Either a torn header (n > 0 && err == io.EOF) or another read error at the tail
 			if truncErr := file.Truncate(offset); truncErr != nil {
-				return nil, truncErr
+				return nil, 0, truncErr
 			}
 			break
 		}
@@ -74,16 +75,19 @@ func ScanWAL(file *os.File) (map[string]Entry, error) {
 		if err != nil || int64(n) < recSize {
 			// Torn payload / incomplete record at the tail
 			if truncErr := file.Truncate(offset); truncErr != nil {
-				return nil, truncErr
+				return nil, 0, truncErr
 			}
 			break
 		}
 		if binary.BigEndian.Uint32(recBuf[0:4]) != crc32.ChecksumIEEE(recBuf[4:]) {
-
 			if truncErr := file.Truncate(offset); truncErr != nil {
-				return nil, truncErr
+				return nil, 0, truncErr
 			}
 			break
+		}
+		lsn := binary.BigEndian.Uint64(recBuf[4:12])
+		if lsn > maxLSN {
+			maxLSN = lsn
 		}
 		key := string(recBuf[21 : 21+keySize])
 		if recBuf[12] == 1 {
@@ -94,6 +98,5 @@ func ScanWAL(file *os.File) (map[string]Entry, error) {
 		fmt.Printf("offset=%d size=%d\n", offset, recSize)
 		offset += recSize
 	}
-	return keyDir, nil
-
+	return keyDir, maxLSN + 1, nil
 }
