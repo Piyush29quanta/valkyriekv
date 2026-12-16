@@ -2,9 +2,11 @@ package main
 
 import (
 	"os"
+	"sync"
 )
 
 type Store struct {
+	mu     sync.RWMutex
 	file   *os.File
 	keyDir map[string]Entry
 	lsn    uint64
@@ -30,6 +32,8 @@ func OpenStore(path string) (*Store, error) {
 }
 
 func (s *Store) Put(key, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	rec := EncodeRecord(s.lsn, key, value, 0)
 
 	info, err := s.file.Stat()
@@ -52,6 +56,8 @@ func (s *Store) Put(key, value []byte) error {
 }
 
 func (s *Store) Get(key []byte) ([]byte, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	entry, ok := s.keyDir[string(key)]
 	if !ok {
 		return nil, false, nil
@@ -68,6 +74,8 @@ func (s *Store) Get(key []byte) ([]byte, bool, error) {
 }
 
 func (s *Store) Delete(key []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	rec := EncodeRecord(s.lsn, key, nil, 1)
 	if _, err := s.file.Write(rec); err != nil {
 		return err
@@ -79,4 +87,8 @@ func (s *Store) Delete(key []byte) error {
 
 	s.lsn++
 	return nil
+}
+
+func (s *Store) Close() error {
+    return s.file.Close()
 }
