@@ -1,0 +1,101 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Static analysis
+        run: go vet ./...
+
+      - name: Run tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build Android ARM64 binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: android
+          GOARCH: arm64
+        run: go build -trimpath -buildmode=pie -ldflags="-s -w" -o valkyriekv-android-arm64 .
+
+      - name: Upload ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: valkyriekv-android-arm64
+          path: valkyriekv-android-arm64
+
+  deploy:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download ARM64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: valkyriekv-android-arm64
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          ping: ${{ secrets.PHONE_HOST }}
+
+      - name: Deploy and restart ValkyrieKV on phone
+        env:
+          PHONE_HOST: ${{ secrets.PHONE_HOST }}
+          PHONE_USER: ${{ secrets.PHONE_USER }}
+          PHONE_SSH_KEY: ${{ secrets.PHONE_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$PHONE_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          ssh -p 8022 -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no \
+            "${PHONE_USER}@${PHONE_HOST}" "mkdir -p ~/valkyriekv"
+
+          scp -P 8022 -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no \
+            valkyriekv-android-arm64 "${PHONE_USER}@${PHONE_HOST}:valkyriekv/valkyriekv.new"
+
+          ssh -p 8022 -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no \
+            "${PHONE_USER}@${PHONE_HOST}" '
+          set -e
+          cd ~/valkyriekv
+          chmod +x valkyriekv.new
+          mv valkyriekv.new valkyriekv
+
+          if [ -f valkyriekv.pid ]; then
+            OLD_PID=$(cat valkyriekv.pid)
+            kill -TERM "$OLD_PID" 2>/dev/null || true
+            for i in 1 2 3 4 5; do
+              kill -0 "$OLD_PID" 2>/dev/null || break
+              sleep 1
+            done
+            kill -9 "$OLD_PID" 2>/dev/null || true
+          fi
+
+          nohup ./valkyriekv > valkyriekv.log 2>&1 < /dev/null &
+          NEW_PID=$!
+          echo "$NEW_PID" > valkyriekv.pid
+          sleep 1
+          if ! kill -0 "$NEW_PID" 2>/dev/null; then
+            echo "ValkyrieKV failed to stay running:"
+            cat valkyriekv.log
+            exit 1
+          fi
+          cat valkyriekv.log
+          '
